@@ -16,8 +16,8 @@
 namespace meshsat
 {
 static constexpr int32_t TICK_MS = 5 * 1000;
-// While it charges, the charger chip warms itself (about 0,65 W at 500 mA): charging pauses this often for this long
-// and the chip is read at the end of the pause, so its own charging heat does not count.
+// While it charges, the charger chip warms itself (about 0,7 W at 500 mA into a low cell): charging pauses this often
+// for this long and the chip is read at the end of the pause; a hot reading then waits for it to cool (settleMs).
 static constexpr uint32_t PAUSE_EVERY_MS = 10 * 60 * 1000UL;
 static constexpr uint32_t PAUSE_MS = 45 * 1000UL;
 // While it does not charge, the chip is read this often.
@@ -29,12 +29,17 @@ class ChargeGuardThread : public concurrency::OSThread
   public:
     ChargeGuardThread() : concurrency::OSThread("ChargeGuard") {}
     void noteModem(float c) { guard.noteModem(millis(), c); }
-    bool state(ChargeVerdict &v, float &roomC) const
+    bool state(ChargeGuardView &v) const
     {
         if (!reported)
             return false;
-        v = lastVerdict;
-        roomC = guard.chargerRoomC(millis());
+        const uint32_t now = millis();
+        v.verdict = lastVerdict;
+        v.roomC = guard.chargerRoomC(now);
+        v.modemFresh = guard.modemFresh(now);
+        v.modemC = guard.modemC();
+        v.holdLeftMs = guard.holdLeftMs(now, lastVerdict);
+        v.limits = guard.limits();
         return true;
     }
 
@@ -42,7 +47,7 @@ class ChargeGuardThread : public concurrency::OSThread
     int32_t runOnce() override;
 
   private:
-    void setCharging(bool on, uint32_t now);
+    void setCharging(bool on);
     void readCharger(uint32_t now);
     void report(ChargeVerdict v, uint32_t now);
 
@@ -51,7 +56,9 @@ class ChargeGuardThread : public concurrency::OSThread
     bool chargingOn = false;
     bool pausing = false;
     uint32_t pauseStartMs = 0;
-    uint32_t chargingSinceMs = 0;
+    // A charging run counts from the first tick the PMIC is seen charging.
+    bool running = false;
+    uint32_t runStartMs = 0;
     uint32_t lastReadMs = 0;
     bool reported = false;
     ChargeVerdict lastVerdict = ChargeVerdict::NoReading;
@@ -60,7 +67,7 @@ class ChargeGuardThread : public concurrency::OSThread
 
 static ChargeGuardThread *guardThread = nullptr;
 
-void ChargeGuardThread::setCharging(bool on, uint32_t now)
+void ChargeGuardThread::setCharging(bool on)
 {
     if (on == chargingOn)
         return;
@@ -69,8 +76,6 @@ void ChargeGuardThread::setCharging(bool on, uint32_t now)
     else
         pmu->disableCellbatteryCharge();
     chargingOn = on;
-    if (on)
-        chargingSinceMs = now == 0 ? 1 : now;
 }
 
 void ChargeGuardThread::readCharger(uint32_t now)
@@ -94,16 +99,18 @@ void ChargeGuardThread::report(ChargeVerdict v, uint32_t now)
         LOG_INFO("MeshSat charge guard: %s (charger chip %.1f C, room estimate %.1f C, %s)", chargeVerdictText(v),
                  guard.chargerC(), guard.chargerRoomC(now), modem);
 #if HAS_SCREEN
-    // A banner only where someone plugged in can act on it, and never for the start-up wait for a first reading.
+    // A banner only where someone plugged in can act on it; never for the wait for a first reading, the warm-up or the
+    // charger's own cooling.
     const bool plugged = pmu->isVbusIn();
-    const bool quiet = [](ChargeVerdict x) {
-        return x == ChargeVerdict::Allowed || x == ChargeVerdict::NoReading || x == ChargeVerdict::WarmingUp;
-    }(lastVerdict);
-    const bool wasPausedForTemperature = reported && !quiet;
+    const auto quiet = [](ChargeVerdict x) {
+        return x == ChargeVerdict::Allowed || x == ChargeVerdict::NoReading || x == ChargeVerdict::WarmingUp ||
+               x == ChargeVerdict::Cooling;
+    };
+    const bool wasPausedForTemperature = reported && !quiet(lastVerdict);
     if (screen && plugged) {
         if (v == ChargeVerdict::Allowed && wasPausedForTemperature)
             screen->showSimpleBanner("Charging resumed", BANNER_MS);
-        else if (v != ChargeVerdict::Allowed && v != ChargeVerdict::NoReading && v != ChargeVerdict::WarmingUp)
+        else if (!quiet(v))
             screen->showSimpleBanner(chargeVerdictText(v), BANNER_MS);
     }
 #endif
@@ -122,9 +129,10 @@ int32_t ChargeGuardThread::runOnce()
         pmu->enableTemperatureMeasure();
         // Off until a reading allows it: the charger has charged on its own since power-up (P5 measures that gap).
         chargingOn = true;
-        setCharging(false, now);
+        setCharging(false);
         LOG_INFO("MeshSat charge guard: charging only inside 10 to 35 C (charger chip minus its 15 C rise after a "
-                 "10 min warm-up; 9704 board raw for cold, over 50 C for heat); 60 min after cold, 30 min after hot");
+                 "10 min warm-up, a hot chip within 10 min of charging waits for it to cool; 9704 board raw for cold, "
+                 "over 50 C for heat); 60 min after cold, 30 min after hot");
         return 1000;
     }
 
@@ -135,18 +143,26 @@ int32_t ChargeGuardThread::runOnce()
         readCharger(now);
         pausing = false;
     } else if (chargingOn && pmu->isCharging()) {
-        if (Throttle::hasElapsed(chargingSinceMs, PAUSE_EVERY_MS)) {
+        guard.noteCharging(now);
+        if (!running) {
+            running = true;
+            runStartMs = now;
+        }
+        if (Throttle::hasElapsed(runStartMs, PAUSE_EVERY_MS)) {
             pausing = true;
             pauseStartMs = now;
-            setCharging(false, now);
+            running = false;
+            setCharging(false);
             return TICK_MS;
         }
-    } else if (lastReadMs == 0 || Throttle::hasElapsed(lastReadMs, READ_EVERY_MS)) {
-        readCharger(now);
+    } else {
+        running = false;
+        if (lastReadMs == 0 || Throttle::hasElapsed(lastReadMs, READ_EVERY_MS))
+            readCharger(now);
     }
 
     const ChargeVerdict v = guard.evaluate(now);
-    setCharging(v == ChargeVerdict::Allowed, now);
+    setCharging(v == ChargeVerdict::Allowed);
     if (!reported || v != lastVerdict) {
         report(v, now);
         lastVerdict = v;
@@ -161,9 +177,9 @@ void startChargeGuard()
         guardThread = new ChargeGuardThread();
 }
 
-bool chargeGuardState(ChargeVerdict &verdict, float &roomC)
+bool chargeGuardState(ChargeGuardView &view)
 {
-    return guardThread && guardThread->state(verdict, roomC);
+    return guardThread && guardThread->state(view);
 }
 
 void chargeGuardNoteModemC(float c)

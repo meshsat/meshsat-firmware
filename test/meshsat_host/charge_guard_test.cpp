@@ -7,8 +7,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 using meshsat::ChargeGuard;
+using meshsat::ChargeGuardView;
 using meshsat::ChargeVerdict;
 
 static int failures = 0;
@@ -171,6 +173,137 @@ static void impossibleValuesAreNoReading()
     CHECK(g.evaluate(1000) == ChargeVerdict::NoReading);
 }
 
+static void aHotReadingRightAfterChargingWaitsForTheChipToCool()
+{
+    // Unit 0001, 12 Nov 2026: 24 C room (chip about 39 C at rest), cell at 16 %, 500 mA. After a 10 min run and the
+    // 45 s pause the chip still carries its own charging heat.
+    ChargeGuard g;
+    uint32_t now = 1000;
+    g.noteCharger(now, 39.0f);
+    now += 10 * MIN;
+    g.noteCharger(now, 39.0f);
+    CHECK(g.evaluate(now) == ChargeVerdict::Allowed);
+    for (int i = 0; i < 120; ++i) {
+        now += 5000;
+        g.noteCharging(now);
+    }
+    now += 45 * 1000;
+    g.noteCharger(now, 52.0f);
+    CHECK(g.evaluate(now) == ChargeVerdict::Cooling);
+    now += 2 * MIN;
+    g.noteCharger(now, 50.5f);
+    CHECK(g.evaluate(now) == ChargeVerdict::Cooling);
+    // Under the limit again: charging resumes at once, with no hot hold.
+    now += MIN;
+    g.noteCharger(now, 49.0f);
+    CHECK(g.evaluate(now) == ChargeVerdict::Allowed);
+}
+
+static void stillHotTenMinutesAfterChargingIsTooHot()
+{
+    ChargeGuard g(plain());
+    uint32_t now = 1000;
+    g.noteCharger(now, 24.0f);
+    CHECK(g.evaluate(now) == ChargeVerdict::Allowed);
+    const uint32_t stopped = now + MIN;
+    g.noteCharging(stopped);
+    now = stopped + 45 * 1000;
+    g.noteCharger(now, 37.0f);
+    CHECK(g.evaluate(now) == ChargeVerdict::Cooling);
+    now = stopped + 10 * MIN - 1;
+    g.noteCharger(now, 36.5f);
+    CHECK(g.evaluate(now) == ChargeVerdict::Cooling);
+    now = stopped + 10 * MIN;
+    g.noteCharger(now, 36.5f);
+    CHECK(g.evaluate(now) == ChargeVerdict::TooHot);
+    now += MIN;
+    g.noteCharger(now, 30.0f);
+    CHECK(g.evaluate(now) == ChargeVerdict::HotHold);
+    // A run long ago is no excuse: the next hot reading counts at once.
+    now += 30 * MIN;
+    g.noteCharger(now, 36.0f);
+    CHECK(g.evaluate(now) == ChargeVerdict::TooHot);
+}
+
+static void coldCountsAtOnceAfterCharging()
+{
+    ChargeGuard g(plain());
+    g.noteCharger(1000, 20.0f);
+    CHECK(g.evaluate(1000) == ChargeVerdict::Allowed);
+    g.noteCharging(2000);
+    g.noteCharger(2000 + 45 * 1000, 8.0f);
+    CHECK(g.evaluate(2000 + 45 * 1000) == ChargeVerdict::TooCold);
+}
+
+static void theModemsHeatIsNeverDeferred()
+{
+    ChargeGuard g(plain());
+    g.noteCharger(1000, 24.0f);
+    g.noteCharging(2000);
+    g.noteModem(3000, 55.0f);
+    g.noteCharger(3000, 37.0f);
+    CHECK(g.evaluate(3000) == ChargeVerdict::TooHot);
+}
+
+static bool lines(const ChargeGuardView &v, const char *one, const char *two)
+{
+    char a[40] = "";
+    char b[48] = "";
+    if (!meshsat::chargeScreenLines(v, a, sizeof(a), b, sizeof(b)))
+        return one == nullptr;
+    if (one == nullptr || std::strcmp(a, one) != 0 || std::strcmp(b, two) != 0) {
+        std::printf("  screen: \"%s\" / \"%s\"\n", a, b);
+        return false;
+    }
+    return true;
+}
+
+static void theScreenNamesWhatHoldsCharging()
+{
+    ChargeGuardView v;
+    v.roomC = 24.2f;
+    v.verdict = ChargeVerdict::Allowed;
+    CHECK(lines(v, nullptr, nullptr));
+    v.verdict = ChargeVerdict::Cooling;
+    CHECK(lines(v, nullptr, nullptr));
+    v.verdict = ChargeVerdict::WarmingUp;
+    CHECK(lines(v, nullptr, nullptr));
+    // The hold after a hot reading: the room is fine now, so the screen gives the minutes, not a limit it meets.
+    v.verdict = ChargeVerdict::HotHold;
+    v.holdLeftMs = 21 * MIN + 1;
+    CHECK(lines(v, "Cell cooling after heat.", "Charging in 22 min"));
+    v.holdLeftMs = 0;
+    CHECK(lines(v, "Cell cooling after heat.", "Charging in 1 min"));
+    v.verdict = ChargeVerdict::ColdHold;
+    v.holdLeftMs = 59 * MIN;
+    CHECK(lines(v, "Cell warming after cold.", "Charging in 59 min"));
+    v.verdict = ChargeVerdict::TooHot;
+    v.roomC = 37.4f;
+    CHECK(lines(v, "Not charging: too hot.",
+                "37 \xC2\xB0"
+                "C here, max 35 \xC2\xB0"
+                "C"));
+    // Hot by the modem with the room fine: name the modem.
+    v.roomC = 24.0f;
+    v.modemFresh = true;
+    v.modemC = 52.0f;
+    CHECK(lines(v, "Not charging: modem hot.",
+                "Modem 52 \xC2\xB0"
+                "C, max 50 \xC2\xB0"
+                "C"));
+    v.verdict = ChargeVerdict::TooCold;
+    v.modemC = 6.0f;
+    CHECK(lines(v, "Not charging: modem cold.",
+                "Modem 6 \xC2\xB0"
+                "C, min 10 \xC2\xB0"
+                "C"));
+    v.roomC = 4.6f;
+    CHECK(lines(v, "Not charging: too cold.",
+                "5 \xC2\xB0"
+                "C here, min 10 \xC2\xB0"
+                "C"));
+}
+
 int main()
 {
     noReadingNoCharging();
@@ -182,6 +315,11 @@ int main()
     theModemCountsForColdAndForGreatHeat();
     aStaleChargerReadingStopsCharging();
     impossibleValuesAreNoReading();
+    aHotReadingRightAfterChargingWaitsForTheChipToCool();
+    stillHotTenMinutesAfterChargingIsTooHot();
+    coldCountsAtOnceAfterCharging();
+    theModemsHeatIsNeverDeferred();
+    theScreenNamesWhatHoldsCharging();
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);
         return EXIT_FAILURE;

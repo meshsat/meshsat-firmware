@@ -243,13 +243,12 @@ void drawHomeScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, 
         bat = (pct <= 15 && !usb) ? Lamp::Alert : Lamp::On;
     }
     bool chargeHeld = false;
-    bool chargeCold = false;
-    float roomC = 0.0f;
+    char chargeLine1[sizeof(line1)] = "";
+    char chargeLine2[sizeof(line2)] = "";
 #if defined(MESHSAT_CHARGE_GUARD) && defined(HAS_PMU)
-    ChargeVerdict verdict = ChargeVerdict::NoReading;
-    if (usb && chargeGuardState(verdict, roomC)) {
-        chargeCold = verdict == ChargeVerdict::TooCold || verdict == ChargeVerdict::ColdHold;
-        chargeHeld = chargeCold || verdict == ChargeVerdict::TooHot || verdict == ChargeVerdict::HotHold;
+    ChargeGuardView charge;
+    if (usb && chargeGuardState(charge)) {
+        chargeHeld = chargeScreenLines(charge, chargeLine1, sizeof(chargeLine1), chargeLine2, sizeof(chargeLine2));
         if (chargeHeld)
             bat = Lamp::Alert;
     }
@@ -292,19 +291,8 @@ void drawHomeScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, 
         }
         bar = true;
     } else if (chargeHeld) {
-        snprintf(line1, sizeof(line1), "Not charging: too %s.", chargeCold ? "cold" : "hot");
-        if (chargeCold)
-            snprintf(line2, sizeof(line2),
-                     "%d \xC2\xB0"
-                     "C here, starts at 10 \xC2\xB0"
-                     "C",
-                     (int)lroundf(roomC));
-        else
-            snprintf(line2, sizeof(line2),
-                     "%d \xC2\xB0"
-                     "C here, starts under 35 \xC2\xB0"
-                     "C",
-                     (int)lroundf(roomC));
+        snprintf(line1, sizeof(line1), "%s", chargeLine1);
+        snprintf(line2, sizeof(line2), "%s", chargeLine2);
     } else if (bat == Lamp::Alert) {
         snprintf(line1, sizeof(line1), "Battery low.");
         snprintf(line2, sizeof(line2), "Plug in USB-C.");

@@ -8,8 +8,8 @@
 
 namespace meshsat
 {
-// For the screen (MESHSAT-1776): the guard's last verdict and its estimate of the room. False before the first one.
-bool chargeGuardState(ChargeVerdict &verdict, float &roomC);
+// For the screen (MESHSAT-1776): the guard's last verdict, its readings and any hold left. False before the first one.
+bool chargeGuardState(ChargeGuardView &view);
 // The charge temperature guard (MESHSAT-1774, rule in ChargeGuard.h): a thread that reads the charger chip, decides,
 // and switches charging at the AXP2101. Started once from IridiumPipe::begin().
 void startChargeGuard();
