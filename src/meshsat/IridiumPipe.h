@@ -31,7 +31,8 @@ enum class IridiumModemPower : uint8_t {
     Starting,
     // Supply on and the UART open; a JSPR reply has been seen, or a client is on the pipe.
     Running,
-    // Supply on, no reply to any probe: latched, never power-cycled, until a client gets an answer or a reboot.
+    // Supply on, but I_BTD never went high or no probe was answered: never power-cycled; I_BTD is watched and the
+    // modem asked again every 10 min, and an answer (to that, or to a client) ends it.
     Fault,
 };
 
@@ -144,6 +145,8 @@ class IridiumPipe : private concurrency::OSThread
 
     IridiumModemOwner owner() const { return currentOwner.load(); }
     IridiumModemPower modemPower() const;
+    // In a fault: true while the modem has not started (I_BTD low), false while it runs and does not answer.
+    bool modemFaultNoStart() const;
     // The panel switch (MESHSAT-1667): active once this unit's switch was ever pressed. It is the beacon's switch
     // only: "armed" means the beacon is on, and the modem runs whatever the switch says (owner, 6 Nov 2026).
     bool panelButtonActive() const;
@@ -255,6 +258,8 @@ class IridiumPipe : private concurrency::OSThread
     uint32_t lastProbeMs = 0;
     uint32_t probeIntervalMs = 0;
     uint32_t probeMisses = 0;
+    // Which fault: true = I_BTD is low, the modem did not start; false = it started and does not answer.
+    bool faultNoStart = false;
     void sampleCell(uint32_t now);
     void runModemPower(uint32_t now);
     void startModem(uint32_t now, bool railAlreadyOn);

@@ -277,6 +277,7 @@ void drawHomeScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, 
     value[0] = 0;
     if (pipe && pipe->modemPower() == IridiumModemPower::Fault) {
         snprintf(line1, sizeof(line1), "Satellite modem fault.");
+        snprintf(line2, sizeof(line2), pipe->modemFaultNoStart() ? "It did not start." : "It does not answer.");
     } else if (pipe && pipe->beaconDraining()) {
         snprintf(line1, sizeof(line1), "SAT BEACON OFF");
         snprintf(line2, sizeof(line2), "sending its last message");

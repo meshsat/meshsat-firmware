@@ -60,6 +60,8 @@ static constexpr uint32_t PROBE_REPLY_MS = 10 * 1000UL;
 static constexpr uint32_t PROBE_INTERVAL_MIN_MS = 60 * 1000UL;
 static constexpr uint32_t PROBE_INTERVAL_MAX_MS = 10 * 60 * 1000UL;
 static constexpr uint32_t PROBE_MISSES_TO_FAULT = 5;
+// In a fault the modem is asked again at this interval, with no power cycle (MESHSAT-1943).
+static constexpr uint32_t FAULT_PROBE_INTERVAL_MS = 10 * 60 * 1000UL;
 #ifdef MESHSAT_IRIDIUM_BOOTED_PIN
 // With I_BTD wired, a start that never reads booted within this time is a fault.
 static constexpr uint32_t BOOTED_WAIT_MAX_MS = 3 * JSPR_BOOT_WAIT_MS;
@@ -694,13 +696,26 @@ void IridiumPipe::putBeaconStats(uint8_t *out, size_t &at) const
 }
 #endif
 
+// USB for the supply decision. The power status says "no USB" whenever the AXP2101 limits its input current (XPowersLib's
+// isVbusIn() is VBUS good AND not in current limit), which happens for 10 to 60 s every few minutes on a hub or a dock
+// with the cable in. On unit 0001 each of those, with the cell under the off-threshold, shut the 9704 down and started
+// it again 30 s later (MESHSAT-1943). VBUS good alone is the cable.
+static bool usbPresent()
+{
+#ifdef HAS_PMU
+    if (PMU && PMU->getChipModel() == XPOWERS_AXP2101)
+        return static_cast<XPowersAXP2101 *>(PMU)->isVbusGood();
+#endif
+    return powerStatus && powerStatus->getHasUSB();
+}
+
 void IridiumPipe::sampleCell(uint32_t now)
 {
     if (!Throttle::hasElapsed(lastCellSampleMs, CELL_SAMPLE_MS))
         return;
     lastCellSampleMs = now;
     // No reading yet counts as neither: the supply waits for the first one.
-    const bool usb = powerStatus && powerStatus->getHasUSB();
+    const bool usb = usbPresent();
     const bool hasCell = powerStatus && powerStatus->getHasBattery();
     const int mv = hasCell ? powerStatus->getBatteryVoltageMv() : 0;
     // On USB the rail is fed from USB; the cell matters again the moment USB leaves.
@@ -732,6 +747,7 @@ void IridiumPipe::startModem(uint32_t now, bool railAlreadyOn)
     probeAwaiting = false;
     probeMisses = 0;
     probeIntervalMs = PROBE_INTERVAL_MIN_MS;
+    faultNoStart = false;
 #ifdef MESHSAT_IRIDIUM_BOOTED_PIN
     stopAfterBoot = false;
 #endif
@@ -799,8 +815,11 @@ void IridiumPipe::sendProbe(uint32_t now)
     probeAwaiting = true;
     probeSentMs = now;
     lastProbeMs = now;
-    LOG_INFO("MeshSat Iridium: readiness probe %u of %u", static_cast<unsigned>(probeMisses + 1),
-             static_cast<unsigned>(PROBE_MISSES_TO_FAULT));
+    if (modemPowerState == IridiumModemPower::Fault)
+        LOG_INFO("MeshSat Iridium: fault, asking the modem again");
+    else
+        LOG_INFO("MeshSat Iridium: readiness probe %u of %u", static_cast<unsigned>(probeMisses + 1),
+                 static_cast<unsigned>(PROBE_MISSES_TO_FAULT));
 }
 
 void IridiumPipe::runModemPower(uint32_t now)
@@ -878,7 +897,9 @@ void IridiumPipe::runModemPower(uint32_t now)
                 return;
             }
             modemPowerState = IridiumModemPower::Fault;
-            LOG_ERROR("MeshSat Iridium: I_BTD never went high; supply left on, no power cycle, fault latched");
+            faultNoStart = true;
+            LOG_ERROR("MeshSat Iridium: I_BTD never went high; supply left on, no power cycle, fault until I_BTD goes "
+                      "high and the modem answers");
         }
 #else
         if (stopWanted) {
@@ -932,9 +953,10 @@ void IridiumPipe::runModemPower(uint32_t now)
             closeUart();
             if (probeMisses >= PROBE_MISSES_TO_FAULT) {
                 modemPowerState = IridiumModemPower::Fault;
-                LOG_ERROR("MeshSat Iridium: no answer to %u probes; supply left on, no power cycle, fault latched until a "
-                          "client gets an answer or a reboot",
-                          static_cast<unsigned>(probeMisses));
+                faultNoStart = false;
+                LOG_ERROR("MeshSat Iridium: no answer to %u probes; supply left on, no power cycle, fault until the modem "
+                          "answers, asked again every %u min",
+                          static_cast<unsigned>(probeMisses), static_cast<unsigned>(FAULT_PROBE_INTERVAL_MS / 60000));
             } else {
                 probeIntervalMs = probeIntervalMs * 2 > PROBE_INTERVAL_MAX_MS ? PROBE_INTERVAL_MAX_MS : probeIntervalMs * 2;
                 LOG_WARN("MeshSat Iridium: no answer to probe %u of %u, next in %u s", static_cast<unsigned>(probeMisses),
@@ -952,20 +974,69 @@ void IridiumPipe::runModemPower(uint32_t now)
         }
         if (stat.modemAnswered) {
             modemPowerState = IridiumModemPower::Running;
+            faultNoStart = false;
+            probeAwaiting = false;
             probeMisses = 0;
+            probeIntervalMs = PROBE_INTERVAL_MIN_MS;
             LOG_INFO("MeshSat Iridium: fault cleared, the modem answered");
             return;
         }
         // A client may try on its own; an answer clears the fault.
-        if (clientOn && !uartOpen)
-            openUart();
+        if (clientOn) {
+            probeAwaiting = false;
+            if (!uartOpen)
+                openUart();
+            return;
+        }
+        // A fault is not the end (MESHSAT-1943: unit 0001 sat on one for days over a 9704 that was up and answered
+        // at the first read after a reboot). Nothing is toggled; the modem is watched and asked again.
+#ifdef MESHSAT_IRIDIUM_BOOTED_PIN
+        if (digitalRead(MESHSAT_IRIDIUM_BOOTED_PIN) == LOW) {
+            // Not started: nobody to ask.
+            if (uartOpen)
+                closeUart();
+            probeAwaiting = false;
+            if (!faultNoStart) {
+                faultNoStart = true;
+                LOG_WARN("MeshSat Iridium: fault, I_BTD low, the modem is not running; waiting for it");
+            }
+            return;
+        }
+        if (faultNoStart) {
+            faultNoStart = false;
+            LOG_INFO("MeshSat Iridium: fault, I_BTD went high after all");
+            sendProbe(now);
+            return;
+        }
+#endif
+        if (probeAwaiting) {
+            if (!Throttle::hasElapsed(probeSentMs, PROBE_REPLY_MS))
+                return;
+            probeAwaiting = false;
+            closeUart();
+            LOG_WARN("MeshSat Iridium: fault, still no answer, next question in %u min",
+                     static_cast<unsigned>(FAULT_PROBE_INTERVAL_MS / 60000));
+            return;
+        }
+        if (Throttle::hasElapsed(lastProbeMs, FAULT_PROBE_INTERVAL_MS))
+            sendProbe(now);
         return;
     }
+}
+
+bool IridiumPipe::modemFaultNoStart() const
+{
+    return modemPowerState == IridiumModemPower::Fault && faultNoStart;
 }
 #else
 IridiumModemPower IridiumPipe::modemPower() const
 {
     return IridiumModemPower::Running;
+}
+
+bool IridiumPipe::modemFaultNoStart() const
+{
+    return false;
 }
 
 bool IridiumPipe::panelButtonActive() const
