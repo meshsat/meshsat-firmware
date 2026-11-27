@@ -18,6 +18,9 @@ variables:
   stage: build
   image: python:3.12-slim
   tags: [multiarch]
+  # A cold build takes 40 min and saving the 138,000-file cache another 15: at the default hour the job died in the
+  # cache step, after a green build and before its artifacts were uploaded (pipeline 66517).
+  timeout: 2h
   cache:
     key: "pio-$ENV"
     paths:
