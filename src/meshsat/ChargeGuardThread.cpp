@@ -101,7 +101,7 @@ void ChargeGuardThread::report(ChargeVerdict v, uint32_t now)
 #if HAS_SCREEN
     // A banner only where someone plugged in can act on it; never for the wait for a first reading, the warm-up or the
     // charger's own cooling.
-    const bool plugged = pmu->isVbusIn();
+    const bool plugged = pmu->isVbusGood();
     const auto quiet = [](ChargeVerdict x) {
         return x == ChargeVerdict::Allowed || x == ChargeVerdict::NoReading || x == ChargeVerdict::WarmingUp ||
                x == ChargeVerdict::Cooling;

@@ -696,10 +696,10 @@ void IridiumPipe::putBeaconStats(uint8_t *out, size_t &at) const
 }
 #endif
 
-// USB for the supply decision. The power status says "no USB" whenever the AXP2101 limits its input current (XPowersLib's
-// isVbusIn() is VBUS good AND not in current limit), which happens for 10 to 60 s every few minutes on a hub or a dock
-// with the cable in. On unit 0001 each of those, with the cell under the off-threshold, shut the 9704 down and started
-// it again 30 s later (MESHSAT-1943). VBUS good alone is the cable.
+// USB for the supply decision. XPowersLib's isVbusIn() is VBUS good AND not in VINDPM (the charger holding a sagging
+// input voltage), which on a hub or a dock is false for most of the time with the cable in. On unit 0001 each of those,
+// with the cell under the off-threshold, shut the 9704 down and started it again 30 s later (MESHSAT-1943). VBUS good
+// alone is the cable; the power status reads the same since the fix in Power::readPowerStatus.
 static bool usbPresent()
 {
 #ifdef HAS_PMU

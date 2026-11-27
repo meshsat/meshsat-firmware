@@ -1088,6 +1088,14 @@ void Power::readPowerStatus()
         hasBattery = batteryLevel->isBatteryConnect() ? OptTrue : OptFalse;
 #ifndef NRF_APM
         usbPowered = batteryLevel->isVbusIn() ? OptTrue : OptFalse;
+#ifdef HAS_PMU
+        // MeshSat (MESHSAT-1943): XPowersLib's AXP2101 isVbusIn() is "VBUS good AND not in VINDPM" (STATUS2 bit 3,
+        // the charger holding a sagging input voltage). On a hub, a dock or a long cable that bit is set for most of
+        // the time with the cable in, so USB read as unplugged: 23 of 30 one-minute samples on MSC-2 unit 0001.
+        // VBUS good (STATUS1 bit 5) alone is the cable.
+        if (PMU && PMU->getChipModel() == XPOWERS_AXP2101)
+            usbPowered = static_cast<XPowersAXP2101 *>(PMU)->isVbusGood() ? OptTrue : OptFalse;
+#endif
         isChargingNow = batteryLevel->isCharging() ? OptTrue : OptFalse;
 #endif
         if (hasBattery) {
